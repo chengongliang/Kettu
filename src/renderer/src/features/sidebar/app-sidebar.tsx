@@ -94,6 +94,7 @@ import { botsOn, useBotsStore } from '@renderer/stores/bots'
 import {
   openAgentSettings,
   openSettings,
+  openSplitSessionIds,
   PINNED_GROUP,
   showAllRows,
   THIS_COMPUTER,
@@ -150,6 +151,7 @@ export function SidebarList() {
   // list follows its Tab stop, and each group follows its own sessions.
   const tasks = useTasksStore((s) => s.summaries)
   const main = useViewStore((s) => s.main)
+  const openSessionIds = useViewStore(useShallow(openSplitSessionIds))
   const sidebarView = useViewStore((s) => s.sidebarView)
   const collapsedProjects = useViewStore((s) => s.collapsedProjects)
   const expandedParents = useViewStore((s) => s.expandedParents)
@@ -170,7 +172,7 @@ export function SidebarList() {
   const stopKey = useSessionsStore((s) =>
     tabStopKey(
       sidebarTabStop(
-        { main, collapsedProjects, expandedParents, hosts, away },
+        { main, collapsedProjects, expandedParents, openSessionIds, hosts, away },
         s.byId,
         projects,
         tasks,
@@ -585,6 +587,13 @@ function ProjectGroup({
   const shownId = useViewStore((s) =>
     s.main.kind === 'session' ? s.main.sessionId : s.main.kind === 'task' ? s.main.taskId : null,
   )
+  const splitOpenIds = useViewStore(useShallow(openSplitSessionIds))
+  const openIds = useMemo(() => {
+    if (splitOpenIds.length === 0) return shownId
+    const set = new Set<string>(splitOpenIds)
+    if (shownId !== null) set.add(shownId)
+    return set
+  }, [shownId, splitOpenIds])
   const [moreOpen, setMoreOpen] = useState(false)
   const [moreMounted, setMoreMounted] = useState(false)
   if (moreOpen && !moreMounted) setMoreMounted(true)
@@ -675,12 +684,12 @@ function ProjectGroup({
     return () => registerSidebarSortGroup(key, null)
   }, [key, open, canSort, rows.length, handleReorder])
   const collapsedRows = useMemo(
-    () => (open || away ? [] : rows.filter(isCollapsedVisibleRow)),
-    [open, away, rows],
+    () => (open || away ? [] : rows.filter((item) => isCollapsedVisibleRow(item, openIds))),
+    [open, away, rows, openIds],
   )
   const hiddenRows = useMemo(
-    () => (open ? [] : away ? rows : rows.filter((item) => !isCollapsedVisibleRow(item))),
-    [open, away, rows],
+    () => (open ? [] : away ? rows : rows.filter((item) => !isCollapsedVisibleRow(item, openIds))),
+    [open, away, rows, openIds],
   )
   const folderSummary = useMemo(() => {
     if (open || away) return null

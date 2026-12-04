@@ -410,11 +410,17 @@ describe('collapsed project running sessions in SidebarList (#4018)', () => {
         }),
         waitingBg: fakeSession('waitingBg', {
           agentId: 'antigravity',
-          title: 'Background timer',
+          title: 'Background monitor',
           status: 'running',
           phase: 'waiting_background',
-          stillRunning: { commands: 1, subagents: 0, reportsBack: true },
+          stillRunning: { commands: 0, subagents: 0, monitors: 1, reportsBack: true },
           updatedAt: 400,
+        }),
+        bgCommand: fakeSession('bgCommand', {
+          title: 'Background shell',
+          status: 'ready',
+          stillRunning: { commands: 1, subagents: 0, reportsBack: true },
+          updatedAt: 280,
         }),
         otherIdle: fakeSession('otherIdle', {
           projectPath: '/work/idle',
@@ -431,17 +437,20 @@ describe('collapsed project running sessions in SidebarList (#4018)', () => {
 
     const html = renderToStaticMarkup(createElement(SidebarList))
 
-    // Collapsed projects stay marked collapsed and show running rows without sort drag or "Show more".
+    // Collapsed projects stay marked collapsed and show running/background rows without sort drag or "Show more".
     expect(html).toContain('data-sidebar-group="/work/kettu"')
     expect(html).toContain('aria-expanded="false"')
     expect(html).toContain('data-collapsed-running=""')
     expect(recordedRows.map((row) => [row.sessionId, row.indent, row.sortGroupKey])).toEqual([
+      ['waitingBg', true, undefined],
       ['run1', true, undefined],
+      ['bgCommand', true, undefined],
       ['wait1', true, undefined],
     ])
-    // Idle and waiting_background sessions stay hidden; idle collapsed project renders no list.
+    // Idle sessions stay hidden; idle collapsed project renders no list.
     expect(html).not.toContain('Idle chat')
-    expect(html).not.toContain('Background timer')
+    expect(html).toContain('Background monitor')
+    expect(html).toContain('Background shell')
     expect(html).not.toContain('Other idle')
     expect(html.match(/class="ui-as-chat-folder__chats"/g)).toHaveLength(1)
     // Folder header does not duplicate indicators for already visible running rows.
@@ -449,11 +458,11 @@ describe('collapsed project running sessions in SidebarList (#4018)', () => {
     expect(html).not.toContain('waiting for you')
 
     // Clicking a running session opens it directly without expanding the collapsed project.
-    recordedRows[0]!.onOpen()
+    recordedRows[1]!.onOpen()
     expect(useViewStore.getState().main).toEqual({ kind: 'session', sessionId: 'run1' })
     expect(useViewStore.getState().collapsedProjects['/work/kettu']).toBe(true)
 
-    // Once wait1 finishes read it retracts, while run1 finishing unread stays visible until read.
+    // Once wait1 and background tasks finish read they retract, while run1 finishing unread stays visible until read.
     recordedRows.length = 0
     useSessionsStore.setState({
       byId: {
@@ -470,6 +479,22 @@ describe('collapsed project running sessions in SidebarList (#4018)', () => {
           attention: 'none',
           updatedAt: 550,
         }),
+        waitingBg: fakeSession('waitingBg', {
+          agentId: 'antigravity',
+          title: 'Background monitor',
+          status: 'ready',
+          phase: null,
+          stillRunning: null,
+          attention: 'none',
+          updatedAt: 540,
+        }),
+        bgCommand: fakeSession('bgCommand', {
+          title: 'Background shell',
+          status: 'ready',
+          stillRunning: null,
+          attention: 'none',
+          updatedAt: 530,
+        }),
       },
     })
     const afterUnreadHtml = renderToStaticMarkup(createElement(SidebarList))
@@ -478,7 +503,7 @@ describe('collapsed project running sessions in SidebarList (#4018)', () => {
     expect(afterUnreadHtml).not.toContain('Approve command')
     expect(afterUnreadHtml).not.toContain('1 unread session')
 
-    // Once run1 is opened and marked read while still collapsed, it retracts completely.
+    // Once run1 is marked read while still open, it stays visible until the user switches away.
     recordedRows.length = 0
     useSessionsStore.setState({
       byId: {
@@ -491,9 +516,16 @@ describe('collapsed project running sessions in SidebarList (#4018)', () => {
         }),
       },
     })
-    const afterReadHtml = renderToStaticMarkup(createElement(SidebarList))
+    const whileOpenHtml = renderToStaticMarkup(createElement(SidebarList))
+    expect(recordedRows.map((row) => row.sessionId)).toEqual(['run1'])
+    expect(whileOpenHtml).toContain('Build feature')
+
+    // Once the user switches away while still collapsed, run1 retracts completely.
+    recordedRows.length = 0
+    useViewStore.setState({ main: { kind: 'launch' } })
+    const afterLeaveHtml = renderToStaticMarkup(createElement(SidebarList))
     expect(recordedRows).toEqual([])
-    expect(afterReadHtml).not.toContain('ui-as-chat-folder__chats')
+    expect(afterLeaveHtml).not.toContain('ui-as-chat-folder__chats')
   })
 
   it('keeps completed unread sessions and tasks visible while summarizing hidden failed rows on the folder header', () => {
@@ -825,7 +857,7 @@ describe('collapsed project running sessions in SidebarList (#4018)', () => {
     })
     expect(useViewStore.getState().collapsedProjects[hostGroup(onlineHostId)]).toBe(true)
 
-    // Once onlineUnread and onlineTaskDoneUnread are marked read, OnlineActive retracts from under the collapsed host.
+    // While onlineTaskDoneUnread is still open, OnlineActive stays visible even after being marked read.
     recordedRows.length = 0
     recordedTasks.length = 0
     useSessionsStore.setState({
@@ -851,10 +883,110 @@ describe('collapsed project running sessions in SidebarList (#4018)', () => {
         }),
       },
     })
-    const afterReadHtml = renderToStaticMarkup(createElement(SidebarList))
-    expect(afterReadHtml).toContain('LocalActive')
-    expect(afterReadHtml).not.toContain('OnlineActive')
+    const whileTaskOpenHtml = renderToStaticMarkup(createElement(SidebarList))
+    expect(whileTaskOpenHtml).toContain('OnlineActive')
+    expect(recordedRows.map((row) => row.sessionId)).toEqual(['localRun'])
+    expect(recordedTasks.map((row) => row.taskId)).toEqual(['onlineTaskDoneUnread'])
+
+    // Once the user navigates away, OnlineActive retracts from under the collapsed host.
+    recordedRows.length = 0
+    recordedTasks.length = 0
+    useViewStore.setState({ main: { kind: 'launch' } })
+    const afterLeaveHtml = renderToStaticMarkup(createElement(SidebarList))
+    expect(afterLeaveHtml).toContain('LocalActive')
+    expect(afterLeaveHtml).not.toContain('OnlineActive')
     expect(recordedRows.map((row) => row.sessionId)).toEqual(['localRun'])
     expect(recordedTasks).toEqual([])
+  })
+
+  it('keeps currently open idle conversations visible in both primary and split panes when project or host is collapsed', () => {
+    const onlineHostId = 'c'.repeat(32)
+    const remotePath = onHost(onlineHostId, '/work/remote-idle')
+    useHostsStore.setState({
+      status: {
+        signedIn: true,
+        self: { id: 'self', name: 'Local', platform: 'linux', model: '' },
+        hosts: [
+          {
+            id: onlineHostId,
+            name: 'Remote Box',
+            platform: 'linux',
+            model: 'Desktop',
+            connection: { state: 'online', address: { host: '192.168.1.30', port: 9123 } },
+          },
+        ],
+      } as unknown as ReturnType<typeof useHostsStore.getState>['status'],
+      kept: [],
+    })
+    useProjectsStore.setState({
+      projects: [
+        fakeProject('/work/local-proj', 'LocalProj'),
+        fakeProject(remotePath, 'RemoteProj'),
+      ],
+      loaded: true,
+    })
+    useSessionsStore.setState({
+      byId: {
+        openLocal: fakeSession('openLocal', {
+          projectPath: '/work/local-proj',
+          title: 'Open local idle',
+          status: 'ready',
+          updatedAt: 300,
+        }),
+        otherLocal: fakeSession('otherLocal', {
+          projectPath: '/work/local-proj',
+          title: 'Other local idle',
+          status: 'ready',
+          updatedAt: 200,
+        }),
+        openSplitRemote: fakeSession('openSplitRemote', {
+          projectPath: remotePath,
+          title: 'Open split remote',
+          status: 'ready',
+          updatedAt: 250,
+        }),
+      },
+      loaded: true,
+    })
+    useViewStore.setState({
+      main: { kind: 'session', sessionId: 'openLocal' },
+      layout: {
+        focus: 'p1',
+        root: {
+          kind: 'split',
+          id: 'split-1',
+          direction: 'row',
+          share: 1,
+          children: [
+            {
+              kind: 'pane',
+              id: 'p1',
+              share: 0.5,
+              view: { kind: 'session', sessionId: 'openLocal', projectPath: '/work/local-proj' },
+            },
+            {
+              kind: 'pane',
+              id: 'p2',
+              share: 0.5,
+              view: { kind: 'session', sessionId: 'openSplitRemote', projectPath: remotePath },
+            },
+          ],
+        },
+      },
+      visiblePanes: ['p1', 'p2'],
+      collapsedProjects: {
+        [hostGroup(null)]: true,
+        [hostGroup(onlineHostId)]: true,
+        '/work/local-proj': true,
+      },
+    })
+
+    const html = renderToStaticMarkup(createElement(SidebarList))
+    expect(html).toContain('LocalProj')
+    expect(html).toContain('RemoteProj')
+    expect(html).toContain('Open local idle')
+    expect(html).toContain('Open split remote')
+    expect(html).not.toContain('Other local idle')
+    expect(recordedRows.map((row) => row.sessionId)).toEqual(['openLocal', 'openSplitRemote'])
   })
 })

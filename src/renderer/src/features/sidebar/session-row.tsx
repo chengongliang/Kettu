@@ -57,7 +57,7 @@ import { useSessionDragSource } from '@renderer/features/split/session-drag-mode
 import { useSidebarRowSortState } from '@renderer/features/split/sidebar-reorder'
 import { allPanes, paneWithSession } from '@renderer/features/split/layout'
 import { useBotsStore } from '@renderer/stores/bots'
-import { openBot, openSession, useViewStore } from '@renderer/stores/view'
+import { openBot, openSession, openSplitSessionIds, useViewStore } from '@renderer/stores/view'
 import { firstWaiting } from '@renderer/features/session/waiting-card'
 import { RenameHints } from './rename-hints'
 import { useRenameHints } from './rename-scope'
@@ -282,7 +282,12 @@ export const SessionRow = memo(function SessionRow({
     if (event.shiftKey && !event.metaKey && !event.ctrlKey && !event.altKey) {
       const view = useViewStore.getState()
       const order = visibleOrder(
-        { ...view, hosts: sidebarHosts(), away: awayHosts() },
+        {
+          ...view,
+          openSessionIds: openSplitSessionIds(view),
+          hosts: sidebarHosts(),
+          away: awayHosts(),
+        },
         useSessionsStore.getState().byId,
         useProjectsStore.getState().projects,
         {},

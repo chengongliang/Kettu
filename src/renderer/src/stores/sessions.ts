@@ -1,6 +1,7 @@
 import { create } from 'zustand'
 import {
   isActivelyRunning,
+  isWaitingBackground,
   type NoProject,
   type PinnedSessionSortMode,
   type Project,
@@ -1264,6 +1265,8 @@ export interface SidebarView {
   main: MainView
   collapsedProjects: Record<string, true>
   expandedParents: Record<string, boolean>
+  /** Additional session IDs currently visible in split panes beside `main`. */
+  openSessionIds?: readonly string[]
   /**
    * With other hosts added, the hosts the list shows in its order, null being this computer, and
    * Needs you above them; without, the list is this computer's alone.
@@ -1309,14 +1312,38 @@ export function isUnreadSessionSummary(
   return summary.archivedAt == null && summary.attention === 'unread' && summary.status !== 'failed'
 }
 
+/**
+ * Whether a session summary has active background work: waiting_background, commands, monitors,
+ * scheduled timers/crons, sub-agents, or unnamed background tasks.
+ */
+export function isBackgroundSessionSummary(
+  summary: Pick<SessionSummary, 'status' | 'phase' | 'stillRunning' | 'archivedAt'>,
+): boolean {
+  if (summary.archivedAt != null || summary.status === 'failed') return false
+  if (isWaitingBackground(summary)) return true
+  const still = summary.stillRunning
+  if (!still) return false
+  return (
+    still.commands > 0 ||
+    still.subagents > 0 ||
+    (still.monitors ?? 0) > 0 ||
+    (still.scheduled ?? 0) > 0 ||
+    still.unnamed === true
+  )
+}
+
 /** Whether a session summary stays visible while its project or host node is collapsed. */
 export function isCollapsedVisibleSessionSummary(
   summary: Pick<
     SessionSummary,
-    'status' | 'phase' | 'attention' | 'permissionCount' | 'archivedAt'
+    'status' | 'phase' | 'attention' | 'permissionCount' | 'stillRunning' | 'archivedAt'
   >,
 ): boolean {
-  return isRunningSessionSummary(summary) || isUnreadSessionSummary(summary)
+  return (
+    isRunningSessionSummary(summary) ||
+    isBackgroundSessionSummary(summary) ||
+    isUnreadSessionSummary(summary)
+  )
 }
 
 /** Whether a session node has active work itself, in a sub-session, or in a waiting sub-agent. */
@@ -1327,16 +1354,72 @@ export function isRunningSessionNode(node: SessionNode): boolean {
   return node.children.some(isRunningSessionNode)
 }
 
-/** Whether a session node has active or unread work itself, in a sub-session, or in a sub-agent. */
+/** Whether a session node has active, background, or unread work itself, in a sub-session, or in a sub-agent. */
 export function isCollapsedVisibleSessionNode(node: SessionNode): boolean {
   if (node.summary.archivedAt != null) return false
   if (node.running || node.permissionCount > 0) return true
   if (isCollapsedVisibleSessionSummary(node.summary)) return true
+  if (
+    node.subagents.some(
+      (agent) => isRunningSessionSummary(agent) || isBackgroundSessionSummary(agent),
+    )
+  ) {
+    return true
+  }
   return node.children.some(isCollapsedVisibleSessionNode)
 }
 
+function hasOpenId(shown: string | ReadonlySet<string> | null | undefined, id: string): boolean {
+  if (typeof shown === 'string') return shown === id
+  return shown instanceof Set && shown.has(id)
+}
+
+function openSidebarIds(
+  view: Pick<SidebarView, 'main' | 'openSessionIds'>,
+): string | ReadonlySet<string> | null {
+  const primary =
+    view.main.kind === 'session'
+      ? view.main.sessionId
+      : view.main.kind === 'task'
+        ? view.main.taskId
+        : null
+  const extras = view.openSessionIds
+  if (!extras || extras.length === 0) return primary
+  const set = new Set<string>(extras)
+  if (primary !== null) set.add(primary)
+  return set.size === 0 ? null : set
+}
+
+function isOpenSessionNode(
+  node: SessionNode,
+  shown: string | ReadonlySet<string> | null | undefined,
+): boolean {
+  if (!shown || node.summary.archivedAt != null) return false
+  if (hasOpenId(shown, node.summary.id)) return true
+  if (node.subagents.some((agent) => agent.archivedAt == null && hasOpenId(shown, agent.id))) {
+    return true
+  }
+  return node.children.some((child) => isOpenSessionNode(child, shown))
+}
+
+function isOpenSidebarRow(
+  row: SidebarRow,
+  shown: string | ReadonlySet<string> | null | undefined,
+): boolean {
+  if (!shown) return false
+  if (row.kind === 'session') return isOpenSessionNode(row.node, shown)
+  if (row.task.archivedAt != null) return false
+  if (hasOpenId(shown, row.task.id)) return true
+  if (row.origin !== undefined && isOpenSessionNode(row.origin, shown)) return true
+  return row.task.steps.some((step) => step.sessionId !== null && hasOpenId(shown, step.sessionId))
+}
+
 /** Whether a sidebar row stays visible under a collapsed project or host node. */
-export function isCollapsedVisibleRow(row: SidebarRow): boolean {
+export function isCollapsedVisibleRow(
+  row: SidebarRow,
+  shown?: string | ReadonlySet<string> | null,
+): boolean {
+  if (isOpenSidebarRow(row, shown)) return true
   if (row.kind === 'session') return isCollapsedVisibleSessionNode(row.node)
   if (row.task.archivedAt != null) return false
   if (
@@ -1351,9 +1434,10 @@ export function isCollapsedVisibleRow(row: SidebarRow): boolean {
 
 /**
  * The rows the sidebar lists, in its order: Pinned, then No project's, then each project's. A
- * collapsed project or host node keeps its active and unread rows while hiding idle ones;
- * collapsed Pinned, parent or task groups leave out the rows they hide. A row is a session's id,
- * a task's, or a task's step: its session's id, or `taskId/stepId` for a person's step.
+ * collapsed project or host node keeps its open, active, background, and unread rows while hiding
+ * idle ones; collapsed Pinned, parent or task groups leave out the rows they hide. A row is a
+ * session's id, a task's, or a task's step: its session's id, or `taskId/stepId` for a person's
+ * step.
  */
 export function visibleOrder(
   view: SidebarView,
@@ -1363,6 +1447,7 @@ export function visibleOrder(
   noProjects: Readonly<Record<string, NoProject>> = {},
 ): string[] {
   const expanded = (id: string) => view.expandedParents[id] ?? false
+  const shownIds = openSidebarIds(view)
   const hosts = view.hosts ?? [null]
   const visibleProjects = activeProjects(projects)
   const isArchivedPath = (path: string) => {
@@ -1401,7 +1486,7 @@ export function visibleOrder(
       project.sessionOrder,
       'top',
     )
-    return flatten(collapsed ? rows.filter(isCollapsedVisibleRow) : rows)
+    return flatten(collapsed ? rows.filter((row) => isCollapsedVisibleRow(row, shownIds)) : rows)
   }
   const noProjectRows = (hostId: string | null, forceCollapsed = false): string[] => {
     const collapsed = forceCollapsed || Boolean(view.collapsedProjects[noProjectGroup(hostId)])
@@ -1413,7 +1498,7 @@ export function visibleOrder(
       noProjectSessionOrder(noProjects, hostId),
       'top',
     )
-    return flatten(collapsed ? rows.filter(isCollapsedVisibleRow) : rows)
+    return flatten(collapsed ? rows.filter((row) => isCollapsedVisibleRow(row, shownIds)) : rows)
   }
   const folderRows = (folder: PinnedFolder): string[] =>
     folder.project ? projectRows(folder.project) : noProjectRows(folder.hostId)
@@ -1483,13 +1568,14 @@ function isFastVisibleSession(
   }
   const away = hostId !== null && Boolean(view.away?.includes(hostId))
   const hostCollapsed = Boolean(view.hosts && view.collapsedProjects[hostGroup(hostId)])
+  const isShown = hasOpenId(openSidebarIds(view), sessionId)
   if (s.scratch) {
     const pinned = noProjectPinned(noProjects, hostId)
     if (pinned && view.collapsedProjects[PINNED_GROUP]) return false
     const collapsed =
       Boolean(view.collapsedProjects[noProjectGroup(hostId)]) || (!pinned && hostCollapsed)
     if (!collapsed) return true
-    return !away && isCollapsedVisibleSessionSummary(s)
+    return !away && (isShown || isCollapsedVisibleSessionSummary(s))
   }
   const project = findProjectForSession(projects, s)
   if (!project || isProjectArchived(project)) return false
@@ -1497,7 +1583,7 @@ function isFastVisibleSession(
   if (pinned && view.collapsedProjects[PINNED_GROUP]) return false
   const collapsed = Boolean(view.collapsedProjects[project.path]) || (!pinned && hostCollapsed)
   if (!collapsed) return true
-  return !away && isCollapsedVisibleSessionSummary(s)
+  return !away && (isShown || isCollapsedVisibleSessionSummary(s))
 }
 
 /**

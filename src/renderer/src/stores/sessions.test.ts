@@ -218,7 +218,8 @@ describe('sessions store indexing and deduplication', () => {
 
   it('fast-paths sidebarTabStop for visible active top-level sessions and respects collapsed groups', () => {
     const a1 = makeSummary('a1', { projectPath: '/proj/a', updatedAt: 10 })
-    const byId = { a1 }
+    const pinned1 = makeSummary('pinned1', { projectPath: '/proj/a', pinnedAt: 5, updatedAt: 20 })
+    const byId = { a1, pinned1 }
     const projects = [{ path: '/proj/a', name: 'A', addedAt: 1, missing: false, lastOpenedAt: 1 }]
     expect(
       sidebarTabStop(
@@ -232,6 +233,7 @@ describe('sessions store indexing and deduplication', () => {
       ),
     ).toEqual({ kind: 'session', id: 'a1' })
 
+    // A currently open session stays visible under its collapsed project folder.
     expect(
       sidebarTabStop(
         {
@@ -242,7 +244,20 @@ describe('sessions store indexing and deduplication', () => {
         byId,
         projects,
       ),
-    ).toEqual({ kind: 'group', key: '/proj/a' })
+    ).toEqual({ kind: 'session', id: 'a1' })
+
+    // Collapsing the Pinned section hides pinned rows even while open, falling back to the header.
+    expect(
+      sidebarTabStop(
+        {
+          main: { kind: 'session', sessionId: 'pinned1' },
+          collapsedProjects: { [PINNED_GROUP]: true },
+          expandedParents: {},
+        },
+        byId,
+        projects,
+      ),
+    ).toEqual({ kind: 'group', key: PINNED_GROUP })
   })
 
   it('treats waiting_background sessions as not actively running in sidebar trees while preserving process running counts', () => {
@@ -661,7 +676,7 @@ describe('collapsed project running sessions (#4018)', () => {
     ...overrides,
   })
 
-  it('keeps actively running, starting, permission-waiting, and completed-unread rows when collapsed', () => {
+  it('keeps running, starting, waiting, background, and completed-unread rows when collapsed', () => {
     const byId: Record<string, SessionSummary> = {
       running: makeSummary('running', { status: 'running', phase: 'writing', updatedAt: 10 }),
       starting: makeSummary('starting', { status: 'starting', updatedAt: 9 }),
@@ -691,6 +706,17 @@ describe('collapsed project running sessions (#4018)', () => {
         permissionCount: 1,
         updatedAt: 6,
       }),
+      parentWithRunningSubagent: makeSummary('parentWithRunningSubagent', {
+        status: 'ready',
+        updatedAt: 5.8,
+      }),
+      runningSubagent: makeSummary('runningSubagent', {
+        parentId: 'parentWithRunningSubagent',
+        origin: 'subagent',
+        status: 'running',
+        phase: 'working',
+        updatedAt: 5.8,
+      }),
       parentWithUnreadChild: makeSummary('parentWithUnreadChild', {
         status: 'ready',
         updatedAt: 5.5,
@@ -702,6 +728,11 @@ describe('collapsed project running sessions (#4018)', () => {
         updatedAt: 5.5,
       }),
       idle: makeSummary('idle', { status: 'ready', updatedAt: 5 }),
+      emptyStillRunning: makeSummary('emptyStillRunning', {
+        status: 'ready',
+        stillRunning: { commands: 0, subagents: 0, reportsBack: false },
+        updatedAt: 4.5,
+      }),
       unread: makeSummary('unread', { status: 'ready', attention: 'unread', updatedAt: 4 }),
       unreadOrigin: makeSummary('unreadOrigin', {
         status: 'ready',
@@ -714,11 +745,33 @@ describe('collapsed project running sessions (#4018)', () => {
         interrupted: { at: 100, reason: 'restart' },
         updatedAt: 2,
       }),
-      waitingBg: makeSummary('waitingBg', {
+      waitingMonitor: makeSummary('waitingMonitor', {
         agentId: 'antigravity',
         status: 'running',
         phase: 'waiting_background',
+        stillRunning: { commands: 0, subagents: 0, monitors: 1, reportsBack: true },
+        updatedAt: 1.8,
+      }),
+      bgCommandIdle: makeSummary('bgCommandIdle', {
+        status: 'ready',
         stillRunning: { commands: 1, subagents: 0, reportsBack: true },
+        updatedAt: 1.5,
+      }),
+      bgScheduledIdle: makeSummary('bgScheduledIdle', {
+        status: 'ready',
+        stillRunning: { commands: 0, subagents: 0, scheduled: 1, reportsBack: true },
+        updatedAt: 1.2,
+      }),
+      bgUnnamedIdle: makeSummary('bgUnnamedIdle', {
+        status: 'ready',
+        stillRunning: { commands: 0, subagents: 0, reportsBack: true, unnamed: true },
+        updatedAt: 1.1,
+      }),
+      waitingBgNoStill: makeSummary('waitingBgNoStill', {
+        agentId: 'antigravity',
+        status: 'running',
+        phase: 'waiting_background',
+        stillRunning: null,
         updatedAt: 1,
       }),
     }
@@ -749,7 +802,7 @@ describe('collapsed project running sessions (#4018)', () => {
       }),
     ]
     const rows = sortedSidebarRows(sessionTree(byId, '/proj/a'), tasks, 'activity')
-    const kept = rows.filter(isCollapsedVisibleRow).map((r) => r.id)
+    const kept = rows.filter((row) => isCollapsedVisibleRow(row)).map((r) => r.id)
     expect(kept).toEqual([
       'taskOriginRunning',
       'taskRunning',
@@ -760,9 +813,15 @@ describe('collapsed project running sessions (#4018)', () => {
       'waiting',
       'parentWithRunningChild',
       'parentWithWaitingSubagent',
+      'parentWithRunningSubagent',
       'parentWithUnreadChild',
       'unread',
       'taskOriginUnread',
+      'waitingMonitor',
+      'bgCommandIdle',
+      'bgScheduledIdle',
+      'bgUnnamedIdle',
+      'waitingBgNoStill',
     ])
   })
 
@@ -911,7 +970,7 @@ describe('collapsed project running sessions (#4018)', () => {
       ),
     ).toEqual({ kind: 'session', id: 'runA' })
 
-    // Once runA is opened / marked read while /proj/a stays collapsed, it leaves visibleOrder and Tab stop moves back.
+    // Once runA is marked read while still open, it remains visible under the collapsed project.
     const readProjectById = {
       ...unreadProjectById,
       runA: { ...unreadProjectById.runA, attention: 'none' as const },
@@ -926,11 +985,35 @@ describe('collapsed project running sessions (#4018)', () => {
         readProjectById,
         [project],
       ),
-    ).toEqual(['parentA'])
+    ).toEqual(['runA', 'parentA'])
     expect(
       sidebarTabStop(
         {
           main: { kind: 'session', sessionId: 'runA' },
+          collapsedProjects: { '/proj/a': true },
+          expandedParents: {},
+        },
+        readProjectById,
+        [project],
+      ),
+    ).toEqual({ kind: 'session', id: 'runA' })
+
+    // Once the user navigates away from runA while /proj/a stays collapsed, it leaves visibleOrder and Tab stop moves back.
+    expect(
+      visibleOrder(
+        {
+          main: { kind: 'launch' },
+          collapsedProjects: { '/proj/a': true },
+          expandedParents: {},
+        },
+        readProjectById,
+        [project],
+      ),
+    ).toEqual(['parentA'])
+    expect(
+      sidebarTabStop(
+        {
+          main: { kind: 'launch' },
           collapsedProjects: { '/proj/a': true },
           expandedParents: {},
         },
@@ -1046,7 +1129,26 @@ describe('collapsed project running sessions (#4018)', () => {
         tasks,
       ),
     ).toEqual({ kind: 'session', id: 'onlineTaskDoneUnread' })
-    // Idle session inside an otherwise open project under a collapsed host falls back to host heading.
+    // Currently open idle session under a collapsed online host stays visible and focusable, including split panes.
+    expect(
+      visibleOrder(
+        {
+          ...view,
+          main: { kind: 'session', sessionId: 'localIdleInActiveProject' },
+          openSessionIds: ['onlineIdle'],
+        },
+        byId,
+        projects,
+        tasks,
+      ),
+    ).toEqual([
+      'localScratchUnread',
+      'localIdleInActiveProject',
+      'localRun',
+      'onlineTaskDoneUnread',
+      'onlineUnread',
+      'onlineIdle',
+    ])
     expect(
       sidebarTabStop(
         { ...view, main: { kind: 'session', sessionId: 'localIdleInActiveProject' } },
@@ -1054,8 +1156,13 @@ describe('collapsed project running sessions (#4018)', () => {
         projects,
         tasks,
       ),
-    ).toEqual({ kind: 'group', key: hostGroup(null) })
-    // Offline collapsed host hides its running sessions.
+    ).toEqual({ kind: 'session', id: 'localIdleInActiveProject' })
+    // When not open on screen, idle rows stay hidden and Tab stop falls back to host heading.
+    expect(sidebarTabStop({ ...view, main: { kind: 'launch' } }, byId, projects, tasks)).toEqual({
+      kind: 'group',
+      key: hostGroup(null),
+    })
+    // Offline collapsed host hides its running sessions even if main points at one.
     expect(
       sidebarTabStop(
         { ...view, main: { kind: 'session', sessionId: 'offlineRun' } },
