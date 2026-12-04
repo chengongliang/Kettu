@@ -2,6 +2,7 @@ import { createElement, isValidElement, type ReactElement, type ReactNode } from
 import { renderToStaticMarkup } from 'react-dom/server'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Project, SessionSummary } from '@shared/agent-host'
+import type { TaskSummary } from '@shared/workflow'
 import enSidebar from '@shared/locales/en/sidebar.json'
 
 interface RecordedSessionRow {
@@ -13,7 +14,17 @@ interface RecordedSessionRow {
   onOpen: () => void
 }
 
+interface RecordedTaskRow {
+  taskId: string
+  projectPath: string
+  indent?: boolean
+  tabStopId: string | null
+  sortGroupKey?: string
+  onOpen: () => void
+}
+
 const recordedRows: RecordedSessionRow[] = []
+const recordedTasks: RecordedTaskRow[] = []
 
 function lookup(
   catalog: Record<string, unknown>,
@@ -227,6 +238,40 @@ vi.mock('./session-row', () => ({
   },
 }))
 
+vi.mock('./task-row', () => ({
+  TaskRow: ({
+    task,
+    tabStopId,
+    indent,
+    sortGroupKey,
+  }: {
+    task: TaskSummary
+    tabStopId: string | null
+    indent?: boolean
+    sortGroupKey?: string
+  }) => {
+    const onOpen = () => {
+      openTask(task.id)
+    }
+    recordedTasks.push({
+      taskId: task.id,
+      projectPath: task.projectPath,
+      indent,
+      tabStopId,
+      sortGroupKey,
+      onOpen,
+    })
+    return createElement(
+      'li',
+      {
+        'data-task-row': task.id,
+        'data-sort-group': sortGroupKey,
+      },
+      task.title,
+    )
+  },
+}))
+
 vi.mock('./rename-hints', () => ({
   GroupRenameHints: () => null,
 }))
@@ -243,9 +288,9 @@ import { createLayout } from '@renderer/features/split/layout'
 import { onHost } from '@renderer/lib/host-paths'
 import { useHostsStore } from '@renderer/stores/hosts'
 import { useProjectsStore } from '@renderer/stores/projects'
-import { useSessionsStore } from '@renderer/stores/sessions'
+import { hostGroup, useSessionsStore } from '@renderer/stores/sessions'
 import { useTasksStore } from '@renderer/stores/tasks'
-import { NO_PROJECT_GROUP, openSession, useViewStore } from '@renderer/stores/view'
+import { NO_PROJECT_GROUP, openSession, openTask, useViewStore } from '@renderer/stores/view'
 import { SidebarList } from './app-sidebar'
 
 function fakeProject(path: string, name: string, overrides: Partial<Project> = {}): Project {
@@ -289,8 +334,35 @@ function fakeSession(id: string, overrides: Partial<SessionSummary> = {}): Sessi
   }
 }
 
+function fakeTask(id: string, overrides: Partial<TaskSummary> = {}): TaskSummary {
+  return {
+    id,
+    projectPath: '/work/kettu',
+    title: id,
+    workflowId: 'wf-1',
+    workflowName: 'Workflow',
+    status: 'running',
+    end: null,
+    steps: [],
+    at: 1,
+    needsYou: false,
+    error: false,
+    running: false,
+    branch: null,
+    worktreePath: null,
+    agents: [],
+    pinnedAt: null,
+    archivedAt: null,
+    unread: false,
+    createdAt: 1,
+    updatedAt: 100,
+    ...overrides,
+  }
+}
+
 beforeEach(() => {
   recordedRows.length = 0
+  recordedTasks.length = 0
   useSessionsStore.setState({ byId: {}, loaded: true, error: null })
   useProjectsStore.setState({ projects: [], noProjects: {}, loaded: true, error: null })
   useTasksStore.setState({ summaries: {} })
@@ -381,7 +453,7 @@ describe('collapsed project running sessions in SidebarList (#4018)', () => {
     expect(useViewStore.getState().main).toEqual({ kind: 'session', sessionId: 'run1' })
     expect(useViewStore.getState().collapsedProjects['/work/kettu']).toBe(true)
 
-    // Once running sessions finish while still collapsed, they retract and unread shows on the folder header.
+    // Once wait1 finishes read it retracts, while run1 finishing unread stays visible until read.
     recordedRows.length = 0
     useSessionsStore.setState({
       byId: {
@@ -400,38 +472,110 @@ describe('collapsed project running sessions in SidebarList (#4018)', () => {
         }),
       },
     })
-    const afterDoneHtml = renderToStaticMarkup(createElement(SidebarList))
+    const afterUnreadHtml = renderToStaticMarkup(createElement(SidebarList))
+    expect(recordedRows.map((row) => row.sessionId)).toEqual(['run1'])
+    expect(afterUnreadHtml).toContain('Build feature')
+    expect(afterUnreadHtml).not.toContain('Approve command')
+    expect(afterUnreadHtml).not.toContain('1 unread session')
+
+    // Once run1 is opened and marked read while still collapsed, it retracts completely.
+    recordedRows.length = 0
+    useSessionsStore.setState({
+      byId: {
+        ...useSessionsStore.getState().byId,
+        run1: fakeSession('run1', {
+          title: 'Build feature',
+          status: 'ready',
+          attention: 'none',
+          updatedAt: 600,
+        }),
+      },
+    })
+    const afterReadHtml = renderToStaticMarkup(createElement(SidebarList))
     expect(recordedRows).toEqual([])
-    expect(afterDoneHtml).not.toContain('ui-as-chat-folder__chats')
-    expect(afterDoneHtml).toContain('1 unread session')
+    expect(afterReadHtml).not.toContain('ui-as-chat-folder__chats')
   })
 
-  it('still summarizes hidden unread sessions on the folder header while showing a running session below', () => {
+  it('keeps completed unread sessions and tasks visible while summarizing hidden failed rows on the folder header', () => {
     useProjectsStore.setState({ projects: [fakeProject('/work/kettu', 'Kettu')], loaded: true })
     useSessionsStore.setState({
       byId: {
         run1: fakeSession('run1', {
-          title: 'Running task',
+          title: 'Running session',
           status: 'running',
           phase: 'writing',
           updatedAt: 300,
         }),
-        hiddenUnread: fakeSession('hiddenUnread', {
-          title: 'Hidden unread',
+        unreadDone: fakeSession('unreadDone', {
+          title: 'Unread finished session',
           status: 'ready',
           attention: 'unread',
+          updatedAt: 250,
+        }),
+        hiddenFailed: fakeSession('hiddenFailed', {
+          title: 'Hidden failed',
+          status: 'failed',
+          attention: 'error',
           updatedAt: 200,
         }),
       },
       loaded: true,
     })
+    useTasksStore.setState({
+      summaries: {
+        taskDoneUnread: fakeTask('taskDoneUnread', {
+          title: 'Finished unread task',
+          status: 'done',
+          unread: true,
+          updatedAt: 280,
+        }),
+        taskDoneRead: fakeTask('taskDoneRead', {
+          title: 'Finished read task',
+          status: 'done',
+          unread: false,
+          updatedAt: 270,
+        }),
+        taskStuck: fakeTask('taskStuck', {
+          title: 'Stuck task',
+          status: 'running',
+          error: true,
+          running: false,
+          unread: true,
+          updatedAt: 260,
+        }),
+      },
+    })
     useViewStore.setState({ collapsedProjects: { '/work/kettu': true } })
 
     const html = renderToStaticMarkup(createElement(SidebarList))
-    expect(recordedRows.map((row) => row.sessionId)).toEqual(['run1'])
-    expect(html).not.toContain('Hidden unread')
-    expect(html).toContain('1 unread session')
+    expect(recordedRows.map((row) => row.sessionId)).toEqual(['run1', 'unreadDone'])
+    expect(recordedTasks.map((row) => row.taskId)).toEqual(['taskDoneUnread'])
+    expect(html).toContain('Finished unread task')
+    expect(html).not.toContain('Finished read task')
+    expect(html).not.toContain('Stuck task')
+    expect(html).not.toContain('Hidden failed')
+    // Hidden failed session + stuck task summarize on the folder header without duplicating running or unread.
+    expect(html).toContain('2 sessions with errors')
     expect(html).not.toContain('1 session running')
+    expect(html).not.toContain('unread session')
+
+    // Marking the finished task read retracts it automatically.
+    recordedRows.length = 0
+    recordedTasks.length = 0
+    useTasksStore.setState({
+      summaries: {
+        ...useTasksStore.getState().summaries,
+        taskDoneUnread: fakeTask('taskDoneUnread', {
+          title: 'Finished unread task',
+          status: 'done',
+          unread: false,
+          updatedAt: 280,
+        }),
+      },
+    })
+    const afterTaskReadHtml = renderToStaticMarkup(createElement(SidebarList))
+    expect(recordedTasks).toEqual([])
+    expect(afterTaskReadHtml).not.toContain('Finished unread task')
   })
 
   it('shows all running sessions without a Show more button while collapsed, and applies it when expanded', () => {
@@ -548,5 +692,169 @@ describe('collapsed project running sessions in SidebarList (#4018)', () => {
     expect(recordedRows).toEqual([])
     expect(html).not.toContain('Remote run')
     expect(html).not.toContain('ui-as-chat-folder__chats')
+  })
+
+  it('keeps active and unread projects and tasks under collapsed online host nodes while hiding idle ones and offline hosts', () => {
+    const onlineHostId = 'a'.repeat(32)
+    const offlineHostId = 'b'.repeat(32)
+    const onlineActivePath = onHost(onlineHostId, '/work/online-active')
+    const onlineIdlePath = onHost(onlineHostId, '/work/online-idle')
+    const offlineActivePath = onHost(offlineHostId, '/work/offline-active')
+
+    useHostsStore.setState({
+      status: {
+        signedIn: true,
+        self: { id: 'self', name: 'Local', platform: 'linux', model: '' },
+        hosts: [
+          {
+            id: onlineHostId,
+            name: 'Studio Linux',
+            platform: 'linux',
+            model: 'Desktop',
+            connection: { state: 'online', address: { host: '192.168.1.20', port: 9123 } },
+          },
+          {
+            id: offlineHostId,
+            name: 'Office Mac',
+            platform: 'darwin',
+            model: 'MacBookPro',
+            connection: { state: 'offline', since: 100 },
+          },
+        ],
+      } as unknown as ReturnType<typeof useHostsStore.getState>['status'],
+      kept: [],
+    })
+    useProjectsStore.setState({
+      projects: [
+        fakeProject('/work/local-active', 'LocalActive'),
+        fakeProject('/work/local-idle', 'LocalIdle'),
+        fakeProject(onlineActivePath, 'OnlineActive'),
+        fakeProject(onlineIdlePath, 'OnlineIdle'),
+        fakeProject(offlineActivePath, 'OfflineActive'),
+      ],
+      loaded: true,
+    })
+    useSessionsStore.setState({
+      byId: {
+        localRun: fakeSession('localRun', {
+          projectPath: '/work/local-active',
+          title: 'Local run',
+          status: 'running',
+          phase: 'writing',
+          updatedAt: 500,
+        }),
+        localIdleInActive: fakeSession('localIdleInActive', {
+          projectPath: '/work/local-active',
+          title: 'Local idle inside active',
+          status: 'ready',
+          updatedAt: 600,
+        }),
+        localOnlyIdle: fakeSession('localOnlyIdle', {
+          projectPath: '/work/local-idle',
+          title: 'Local only idle',
+          status: 'ready',
+          updatedAt: 400,
+        }),
+        onlineUnread: fakeSession('onlineUnread', {
+          projectPath: onlineActivePath,
+          title: 'Online unread',
+          status: 'ready',
+          attention: 'unread',
+          updatedAt: 450,
+        }),
+        onlineIdle: fakeSession('onlineIdle', {
+          projectPath: onlineIdlePath,
+          title: 'Online idle',
+          status: 'ready',
+          updatedAt: 420,
+        }),
+        offlineRun: fakeSession('offlineRun', {
+          projectPath: offlineActivePath,
+          title: 'Offline run',
+          status: 'running',
+          updatedAt: 700,
+        }),
+      },
+      loaded: true,
+    })
+    useTasksStore.setState({
+      summaries: {
+        onlineTaskDoneUnread: fakeTask('onlineTaskDoneUnread', {
+          projectPath: onlineActivePath,
+          title: 'Online finished task',
+          status: 'done',
+          unread: true,
+          updatedAt: 480,
+        }),
+      },
+    })
+    // Collapse all three host sections while leaving individual projects open in collapsedProjects.
+    useViewStore.setState({
+      collapsedProjects: {
+        [hostGroup(null)]: true,
+        [hostGroup(onlineHostId)]: true,
+        [hostGroup(offlineHostId)]: true,
+      },
+    })
+
+    const html = renderToStaticMarkup(createElement(SidebarList))
+
+    // Online collapsed hosts keep only active/unread projects and only their active/unread rows.
+    expect(html).toContain('data-collapsed-host=""')
+    expect(html).toContain('LocalActive')
+    expect(html).toContain('OnlineActive')
+    expect(html).not.toContain('LocalIdle')
+    expect(html).not.toContain('OnlineIdle')
+    expect(html).not.toContain('OfflineActive')
+    expect(html).not.toContain('Local idle inside active')
+    expect(html).not.toContain('Offline run')
+    expect(recordedRows.map((row) => [row.sessionId, row.indent, row.sortGroupKey])).toEqual([
+      ['localRun', true, undefined],
+      ['onlineUnread', true, undefined],
+    ])
+    expect(recordedTasks.map((row) => [row.taskId, row.indent, row.sortGroupKey])).toEqual([
+      ['onlineTaskDoneUnread', true, undefined],
+    ])
+
+    // Clicking a visible row under a collapsed host opens it without unfolding the host.
+    recordedTasks[0]!.onOpen()
+    expect(useViewStore.getState().main).toEqual({
+      kind: 'task',
+      taskId: 'onlineTaskDoneUnread',
+      flow: true,
+    })
+    expect(useViewStore.getState().collapsedProjects[hostGroup(onlineHostId)]).toBe(true)
+
+    // Once onlineUnread and onlineTaskDoneUnread are marked read, OnlineActive retracts from under the collapsed host.
+    recordedRows.length = 0
+    recordedTasks.length = 0
+    useSessionsStore.setState({
+      byId: {
+        ...useSessionsStore.getState().byId,
+        onlineUnread: fakeSession('onlineUnread', {
+          projectPath: onlineActivePath,
+          title: 'Online unread',
+          status: 'ready',
+          attention: 'none',
+          updatedAt: 450,
+        }),
+      },
+    })
+    useTasksStore.setState({
+      summaries: {
+        onlineTaskDoneUnread: fakeTask('onlineTaskDoneUnread', {
+          projectPath: onlineActivePath,
+          title: 'Online finished task',
+          status: 'done',
+          unread: false,
+          updatedAt: 480,
+        }),
+      },
+    })
+    const afterReadHtml = renderToStaticMarkup(createElement(SidebarList))
+    expect(afterReadHtml).toContain('LocalActive')
+    expect(afterReadHtml).not.toContain('OnlineActive')
+    expect(recordedRows.map((row) => row.sessionId)).toEqual(['localRun'])
+    expect(recordedTasks).toEqual([])
   })
 })

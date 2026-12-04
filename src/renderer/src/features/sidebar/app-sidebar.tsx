@@ -471,7 +471,7 @@ function HostSection({
                 <AddProjectButton hostId={hostId} />
               ))}
           </div>
-          {open && (
+          {open ? (
             <>
               {withBots && <HostBots hostId={hostId} away={away} />}
               {!pinned && (
@@ -498,7 +498,39 @@ function HostSection({
               />
               {own.length === 0 && !scratch && !hasBots && <HostEmpty />}
             </>
-          )}
+          ) : !away ? (
+            <>
+              {!pinned && (
+                <ProjectGroup
+                  project={null}
+                  stop={stop}
+                  onEdit={onEdit}
+                  onImport={onImport}
+                  onArchive={onArchive}
+                  onRemove={onRemove}
+                  hostId={hostId}
+                  away={away}
+                  hostCollapsed
+                />
+              )}
+              {own
+                .filter((project) => project.pinnedAt == null)
+                .map((project) => (
+                  <ProjectGroup
+                    key={project.path}
+                    project={project}
+                    stop={stop}
+                    onEdit={onEdit}
+                    onImport={onImport}
+                    onArchive={onArchive}
+                    onRemove={onRemove}
+                    hostId={hostId}
+                    away={away}
+                    hostCollapsed
+                  />
+                ))}
+            </>
+          ) : null}
         </>
       )}
     </SortableGroup>
@@ -519,6 +551,7 @@ function ProjectGroup({
   hostId = null,
   away = false,
   showHost = false,
+  hostCollapsed = false,
   handleRef,
 }: {
   project: Project | null
@@ -530,6 +563,8 @@ function ProjectGroup({
   hostId?: string | null
   away?: boolean
   showHost?: boolean
+  /** Rendered as an active-only preview under a collapsed host heading. */
+  hostCollapsed?: boolean
   /** Where a drag picks the folder up, when its list can be reordered. */
   handleRef?: (element: Element | null) => void
 }) {
@@ -544,7 +579,8 @@ function ProjectGroup({
     [visibleProjects, project],
   )
   const hostName = useHostLabel(hostId)
-  const open = useViewStore((s) => !s.collapsedProjects[key])
+  const projectOpen = useViewStore((s) => !s.collapsedProjects[key])
+  const open = !hostCollapsed && projectOpen
   const allShown = useViewStore((s) => !!s.allRowsShown[key])
   const shownId = useViewStore((s) =>
     s.main.kind === 'session' ? s.main.sessionId : s.main.kind === 'task' ? s.main.taskId : null,
@@ -660,10 +696,23 @@ function ProjectGroup({
     return collapsedFolderStatus(hiddenNodes, { collapsed: true, away, tasks: hiddenTasks })
   }, [open, away, hiddenRows])
   const folderLabel = folderSummary ? folderStatusText(t, folderSummary.counts) : undefined
+  if (hostCollapsed && collapsedRows.length === 0) return null
   if (!project && tree.length === 0) return null
   const limited = limitRows(rows, allShown, (row) => rowInSight(row, shownId))
   const shownRows = open ? limited.rows : collapsedRows
-  const toggle = () => toggleGroup(key)
+  const toggle = () => {
+    if (hostCollapsed) {
+      expandHostProject(hostGroup(hostId), key)
+      if (typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(() => {
+          if (document.activeElement !== document.body) return
+          document.querySelector<HTMLElement>(`[data-sidebar-group="${CSS.escape(key)}"]`)?.focus()
+        })
+      }
+      return
+    }
+    toggleGroup(key)
+  }
   const groupStop = stop?.kind === 'group' && stop.key === key
   const tabStopId = stop?.kind === 'session' ? stop.id : null
   const newLabel = project ? t('project.newSessionIn', { name }) : t('project.newSessionNoProject')
@@ -821,6 +870,7 @@ function ProjectGroup({
         className="ui-as-chat-folder-row"
         data-has-tools=""
         data-menu={moreOpen || menuOpen || undefined}
+        data-collapsed-host={hostCollapsed ? '' : undefined}
       >
         <ContextMenu
           onOpenChange={setMenuOpen}
@@ -1008,6 +1058,16 @@ function toggleGroup(key: string): void {
     const collapsedProjects = { ...s.collapsedProjects }
     if (collapsedProjects[key]) delete collapsedProjects[key]
     else collapsedProjects[key] = true
+    return { collapsedProjects }
+  })
+}
+
+function expandHostProject(hostKey: string, projectKey: string): void {
+  useViewStore.setState((s) => {
+    if (!s.collapsedProjects[hostKey] && !s.collapsedProjects[projectKey]) return s
+    const collapsedProjects = { ...s.collapsedProjects }
+    delete collapsedProjects[hostKey]
+    delete collapsedProjects[projectKey]
     return { collapsedProjects }
   })
 }

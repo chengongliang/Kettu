@@ -10,6 +10,7 @@ import {
   archivedSessions,
   groupSessionTree,
   hasNoProjectSessions,
+  hostGroup,
   isCollapsedVisibleRow,
   localHarnessCounts,
   needsYouSummaries,
@@ -660,7 +661,7 @@ describe('collapsed project running sessions (#4018)', () => {
     ...overrides,
   })
 
-  it('keeps only actively running, starting, and permission-waiting rows when collapsed', () => {
+  it('keeps actively running, starting, permission-waiting, and completed-unread rows when collapsed', () => {
     const byId: Record<string, SessionSummary> = {
       running: makeSummary('running', { status: 'running', phase: 'writing', updatedAt: 10 }),
       starting: makeSummary('starting', { status: 'starting', updatedAt: 9 }),
@@ -690,8 +691,23 @@ describe('collapsed project running sessions (#4018)', () => {
         permissionCount: 1,
         updatedAt: 6,
       }),
+      parentWithUnreadChild: makeSummary('parentWithUnreadChild', {
+        status: 'ready',
+        updatedAt: 5.5,
+      }),
+      unreadChild: makeSummary('unreadChild', {
+        parentId: 'parentWithUnreadChild',
+        status: 'ready',
+        attention: 'unread',
+        updatedAt: 5.5,
+      }),
       idle: makeSummary('idle', { status: 'ready', updatedAt: 5 }),
       unread: makeSummary('unread', { status: 'ready', attention: 'unread', updatedAt: 4 }),
+      unreadOrigin: makeSummary('unreadOrigin', {
+        status: 'ready',
+        attention: 'unread',
+        updatedAt: 3.5,
+      }),
       failed: makeSummary('failed', { status: 'failed', attention: 'error', updatedAt: 3 }),
       interrupted: makeSummary('interrupted', {
         status: 'closed',
@@ -709,12 +725,27 @@ describe('collapsed project running sessions (#4018)', () => {
     const tasks: TaskSummary[] = [
       makeTask('taskRunning', { status: 'running', running: true, updatedAt: 11 }),
       makeTask('taskWaiting', { status: 'running', needsYou: true, error: false, updatedAt: 10 }),
-      makeTask('taskStuck', { status: 'running', error: true, running: false, updatedAt: 9 }),
-      makeTask('taskDone', { status: 'done', unread: true, updatedAt: 8 }),
+      makeTask('taskStuck', {
+        status: 'running',
+        error: true,
+        running: false,
+        unread: true,
+        updatedAt: 9,
+      }),
+      makeTask('taskDoneUnread', { status: 'done', unread: true, updatedAt: 8.5 }),
+      makeTask('taskDroppedUnread', { status: 'dropped', unread: true, updatedAt: 8.2 }),
+      makeTask('taskDoneRead', { status: 'done', unread: false, updatedAt: 8.1 }),
       makeTask('taskOriginRunning', {
         status: 'done',
+        unread: false,
         from: { sessionId: 'running' },
         updatedAt: 12,
+      }),
+      makeTask('taskOriginUnread', {
+        status: 'done',
+        unread: false,
+        from: { sessionId: 'unreadOrigin' },
+        updatedAt: 3.8,
       }),
     ]
     const rows = sortedSidebarRows(sessionTree(byId, '/proj/a'), tasks, 'activity')
@@ -724,13 +755,18 @@ describe('collapsed project running sessions (#4018)', () => {
       'taskRunning',
       'taskWaiting',
       'starting',
+      'taskDoneUnread',
+      'taskDroppedUnread',
       'waiting',
       'parentWithRunningChild',
       'parentWithWaitingSubagent',
+      'parentWithUnreadChild',
+      'unread',
+      'taskOriginUnread',
     ])
   })
 
-  it('includes collapsed project running sessions in visibleOrder and sidebarTabStop, then retracts them when done', () => {
+  it('includes collapsed project running and unread sessions in visibleOrder and sidebarTabStop, then retracts them when read', () => {
     const project: Project = {
       path: '/proj/a',
       name: 'A',
@@ -845,8 +881,8 @@ describe('collapsed project running sessions (#4018)', () => {
       ),
     ).toEqual(['scratchRun', 'runA', 'parentA', 'childRunA'])
 
-    // Once runA finishes while /proj/a stays collapsed, it leaves visibleOrder and Tab stop moves back.
-    const finishedProjectById = {
+    // Once runA finishes as unread while /proj/a stays collapsed, it remains visible until read.
+    const unreadProjectById = {
       runA: { ...byId.runA!, status: 'ready' as const, phase: null, attention: 'unread' as const },
       idleA: byId.idleA!,
       parentA: byId.parentA!,
@@ -859,7 +895,35 @@ describe('collapsed project running sessions (#4018)', () => {
           collapsedProjects: { '/proj/a': true },
           expandedParents: {},
         },
-        finishedProjectById,
+        unreadProjectById,
+        [project],
+      ),
+    ).toEqual(['runA', 'parentA'])
+    expect(
+      sidebarTabStop(
+        {
+          main: { kind: 'session', sessionId: 'runA' },
+          collapsedProjects: { '/proj/a': true },
+          expandedParents: {},
+        },
+        unreadProjectById,
+        [project],
+      ),
+    ).toEqual({ kind: 'session', id: 'runA' })
+
+    // Once runA is opened / marked read while /proj/a stays collapsed, it leaves visibleOrder and Tab stop moves back.
+    const readProjectById = {
+      ...unreadProjectById,
+      runA: { ...unreadProjectById.runA, attention: 'none' as const },
+    }
+    expect(
+      visibleOrder(
+        {
+          main: { kind: 'session', sessionId: 'runA' },
+          collapsedProjects: { '/proj/a': true },
+          expandedParents: {},
+        },
+        readProjectById,
         [project],
       ),
     ).toEqual(['parentA'])
@@ -870,9 +934,135 @@ describe('collapsed project running sessions (#4018)', () => {
           collapsedProjects: { '/proj/a': true },
           expandedParents: {},
         },
-        finishedProjectById,
+        readProjectById,
         [project],
       ),
     ).toEqual({ kind: 'group', key: '/proj/a' })
+  })
+
+  it('keeps active and unread project rows under collapsed online host nodes in visibleOrder and sidebarTabStop', () => {
+    const onlineRemote = 'a'.repeat(32)
+    const offlineRemote = 'b'.repeat(32)
+    const onlineProjPath = onHost(onlineRemote, '/work/online')
+    const onlineIdleProjPath = onHost(onlineRemote, '/work/online-idle')
+    const offlineProjPath = onHost(offlineRemote, '/work/offline')
+    const projects: Project[] = [
+      { path: '/proj/local', name: 'Local', missing: false, lastOpenedAt: 1 },
+      { path: '/proj/local-idle', name: 'LocalIdle', missing: false, lastOpenedAt: 1 },
+      { path: onlineProjPath, name: 'Online', missing: false, lastOpenedAt: 1 },
+      { path: onlineIdleProjPath, name: 'OnlineIdle', missing: false, lastOpenedAt: 1 },
+      { path: offlineProjPath, name: 'Offline', missing: false, lastOpenedAt: 1 },
+    ]
+    const byId: Record<string, SessionSummary> = {
+      localScratchUnread: makeSummary('localScratchUnread', {
+        projectPath: '/tmp/s-unread',
+        scratch: true,
+        status: 'ready',
+        attention: 'unread',
+        updatedAt: 500,
+      }),
+      localScratchIdle: makeSummary('localScratchIdle', {
+        projectPath: '/tmp/s-idle',
+        scratch: true,
+        status: 'ready',
+        updatedAt: 600,
+      }),
+      localRun: makeSummary('localRun', {
+        projectPath: '/proj/local',
+        status: 'running',
+        phase: 'writing',
+        updatedAt: 400,
+      }),
+      localIdleInActiveProject: makeSummary('localIdleInActiveProject', {
+        projectPath: '/proj/local',
+        status: 'ready',
+        updatedAt: 700,
+      }),
+      localOnlyIdle: makeSummary('localOnlyIdle', {
+        projectPath: '/proj/local-idle',
+        status: 'ready',
+        updatedAt: 300,
+      }),
+      onlineUnread: makeSummary('onlineUnread', {
+        projectPath: onlineProjPath,
+        status: 'ready',
+        attention: 'unread',
+        updatedAt: 450,
+      }),
+      onlineIdle: makeSummary('onlineIdle', {
+        projectPath: onlineIdleProjPath,
+        status: 'ready',
+        updatedAt: 800,
+      }),
+      offlineRun: makeSummary('offlineRun', {
+        projectPath: offlineProjPath,
+        status: 'running',
+        updatedAt: 900,
+      }),
+    }
+    const tasks: Record<string, TaskSummary> = {
+      onlineTaskDoneUnread: makeTask('onlineTaskDoneUnread', {
+        projectPath: onlineProjPath,
+        status: 'done',
+        unread: true,
+        updatedAt: 480,
+      }),
+      onlineTaskDoneRead: makeTask('onlineTaskDoneRead', {
+        projectPath: onlineProjPath,
+        status: 'done',
+        unread: false,
+        updatedAt: 490,
+      }),
+    }
+    const view = {
+      main: { kind: 'session' as const, sessionId: 'onlineUnread' },
+      collapsedProjects: {
+        [hostGroup(null)]: true as const,
+        [hostGroup(onlineRemote)]: true as const,
+        [hostGroup(offlineRemote)]: true as const,
+      },
+      expandedParents: {},
+      hosts: [null, onlineRemote, offlineRemote] as const,
+      away: [offlineRemote],
+    }
+
+    expect(visibleOrder(view, byId, projects, tasks)).toEqual([
+      'localScratchUnread',
+      'localRun',
+      'onlineTaskDoneUnread',
+      'onlineUnread',
+    ])
+    // Fast path keeps active/unread session under a collapsed online host.
+    expect(sidebarTabStop(view, byId, projects, tasks)).toEqual({
+      kind: 'session',
+      id: 'onlineUnread',
+    })
+    // Unread ended task under a collapsed online host stays focusable too.
+    expect(
+      sidebarTabStop(
+        { ...view, main: { kind: 'task', taskId: 'onlineTaskDoneUnread' } },
+        byId,
+        projects,
+        tasks,
+      ),
+    ).toEqual({ kind: 'session', id: 'onlineTaskDoneUnread' })
+    // Idle session inside an otherwise open project under a collapsed host falls back to host heading.
+    expect(
+      sidebarTabStop(
+        { ...view, main: { kind: 'session', sessionId: 'localIdleInActiveProject' } },
+        byId,
+        projects,
+        tasks,
+      ),
+    ).toEqual({ kind: 'group', key: hostGroup(null) })
+    // Offline collapsed host hides its running sessions.
+    expect(
+      sidebarTabStop(
+        { ...view, main: { kind: 'session', sessionId: 'offlineRun' } },
+        byId,
+        projects,
+        tasks,
+      ),
+    ).toEqual({ kind: 'group', key: hostGroup(null) })
   })
 })

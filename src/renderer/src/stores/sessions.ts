@@ -1302,6 +1302,23 @@ export function isRunningSessionSummary(
   )
 }
 
+/** Whether a session summary is completed or idle with an unread reply waiting to be viewed. */
+export function isUnreadSessionSummary(
+  summary: Pick<SessionSummary, 'status' | 'attention' | 'archivedAt'>,
+): boolean {
+  return summary.archivedAt == null && summary.attention === 'unread' && summary.status !== 'failed'
+}
+
+/** Whether a session summary stays visible while its project or host node is collapsed. */
+export function isCollapsedVisibleSessionSummary(
+  summary: Pick<
+    SessionSummary,
+    'status' | 'phase' | 'attention' | 'permissionCount' | 'archivedAt'
+  >,
+): boolean {
+  return isRunningSessionSummary(summary) || isUnreadSessionSummary(summary)
+}
+
 /** Whether a session node has active work itself, in a sub-session, or in a waiting sub-agent. */
 export function isRunningSessionNode(node: SessionNode): boolean {
   if (node.summary.archivedAt != null) return false
@@ -1310,9 +1327,17 @@ export function isRunningSessionNode(node: SessionNode): boolean {
   return node.children.some(isRunningSessionNode)
 }
 
-/** Whether a sidebar row stays visible under its project folder while the folder is collapsed. */
+/** Whether a session node has active or unread work itself, in a sub-session, or in a sub-agent. */
+export function isCollapsedVisibleSessionNode(node: SessionNode): boolean {
+  if (node.summary.archivedAt != null) return false
+  if (node.running || node.permissionCount > 0) return true
+  if (isCollapsedVisibleSessionSummary(node.summary)) return true
+  return node.children.some(isCollapsedVisibleSessionNode)
+}
+
+/** Whether a sidebar row stays visible under a collapsed project or host node. */
 export function isCollapsedVisibleRow(row: SidebarRow): boolean {
-  if (row.kind === 'session') return isRunningSessionNode(row.node)
+  if (row.kind === 'session') return isCollapsedVisibleSessionNode(row.node)
   if (row.task.archivedAt != null) return false
   if (
     row.task.status === 'running' &&
@@ -1320,14 +1345,15 @@ export function isCollapsedVisibleRow(row: SidebarRow): boolean {
   ) {
     return true
   }
-  return row.origin !== undefined && isRunningSessionNode(row.origin)
+  if (row.task.status !== 'running' && row.task.unread) return true
+  return row.origin !== undefined && isCollapsedVisibleSessionNode(row.origin)
 }
 
 /**
  * The rows the sidebar lists, in its order: Pinned, then No project's, then each project's. A
- * collapsed project folder keeps its running rows while hiding idle ones; collapsed host, Pinned,
- * parent or task groups leave out the rows they hide. A row is a session's id, a task's, or a
- * task's step: its session's id, or `taskId/stepId` for a person's step.
+ * collapsed project or host node keeps its active and unread rows while hiding idle ones;
+ * collapsed Pinned, parent or task groups leave out the rows they hide. A row is a session's id,
+ * a task's, or a task's step: its session's id, or `taskId/stepId` for a person's step.
  */
 export function visibleOrder(
   view: SidebarView,
@@ -1365,8 +1391,8 @@ export function visibleOrder(
               : []),
           ],
     )
-  const projectRows = (project: Project): string[] => {
-    const collapsed = Boolean(view.collapsedProjects[project.path])
+  const projectRows = (project: Project, forceCollapsed = false): string[] => {
+    const collapsed = forceCollapsed || Boolean(view.collapsedProjects[project.path])
     if (collapsed && !reachable(project.path)) return []
     const rows = sortedSidebarRows(
       projectSessionTree(byId, project, projects),
@@ -1377,8 +1403,8 @@ export function visibleOrder(
     )
     return flatten(collapsed ? rows.filter(isCollapsedVisibleRow) : rows)
   }
-  const noProjectRows = (hostId: string | null): string[] => {
-    const collapsed = Boolean(view.collapsedProjects[noProjectGroup(hostId)])
+  const noProjectRows = (hostId: string | null, forceCollapsed = false): string[] => {
+    const collapsed = forceCollapsed || Boolean(view.collapsedProjects[noProjectGroup(hostId)])
     if (collapsed && hostAway(hostId)) return []
     const rows = sortedSidebarRows(
       sessionTree(byId, null, hostId),
@@ -1416,16 +1442,16 @@ export function visibleOrder(
             ),
           ),
         ]),
-    ...hosts.flatMap((hostId) =>
-      view.collapsedProjects[hostGroup(hostId)]
-        ? []
-        : [
-            ...(noProjectPinned(noProjects, hostId) ? [] : noProjectRows(hostId)),
-            ...visibleProjects
-              .filter((p) => p.pinnedAt == null && hostOfPath(p.path) === hostId)
-              .flatMap(projectRows),
-          ],
-    ),
+    ...hosts.flatMap((hostId) => {
+      const hostCollapsed = Boolean(view.hosts && view.collapsedProjects[hostGroup(hostId)])
+      if (hostCollapsed && hostAway(hostId)) return []
+      return [
+        ...(noProjectPinned(noProjects, hostId) ? [] : noProjectRows(hostId, hostCollapsed)),
+        ...visibleProjects
+          .filter((p) => p.pinnedAt == null && hostOfPath(p.path) === hostId)
+          .flatMap((p) => projectRows(p, hostCollapsed)),
+      ]
+    }),
   ]
   // A row Needs you lists is listed in its project as well; the keys visit it once.
   return [...new Set(order)]
@@ -1456,22 +1482,22 @@ function isFastVisibleSession(
     return !isSessionInArchivedProject(s, projects) && !view.collapsedProjects[PINNED_GROUP]
   }
   const away = hostId !== null && Boolean(view.away?.includes(hostId))
+  const hostCollapsed = Boolean(view.hosts && view.collapsedProjects[hostGroup(hostId)])
   if (s.scratch) {
     const pinned = noProjectPinned(noProjects, hostId)
     if (pinned && view.collapsedProjects[PINNED_GROUP]) return false
-    if (!pinned && view.collapsedProjects[hostGroup(hostId)]) return false
-    if (!view.collapsedProjects[noProjectGroup(hostId)]) return true
-    return !away && isRunningSessionSummary(s)
+    const collapsed =
+      Boolean(view.collapsedProjects[noProjectGroup(hostId)]) || (!pinned && hostCollapsed)
+    if (!collapsed) return true
+    return !away && isCollapsedVisibleSessionSummary(s)
   }
   const project = findProjectForSession(projects, s)
   if (!project || isProjectArchived(project)) return false
-  if (project.pinnedAt != null) {
-    if (view.collapsedProjects[PINNED_GROUP]) return false
-  } else if (view.collapsedProjects[hostGroup(hostId)]) {
-    return false
-  }
-  if (!view.collapsedProjects[project.path]) return true
-  return !away && isRunningSessionSummary(s)
+  const pinned = project.pinnedAt != null
+  if (pinned && view.collapsedProjects[PINNED_GROUP]) return false
+  const collapsed = Boolean(view.collapsedProjects[project.path]) || (!pinned && hostCollapsed)
+  if (!collapsed) return true
+  return !away && isCollapsedVisibleSessionSummary(s)
 }
 
 /**
