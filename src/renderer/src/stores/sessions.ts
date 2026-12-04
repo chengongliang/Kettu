@@ -1286,10 +1286,48 @@ export function hostGroup(hostId: string | null): string {
 /** The list's one Tab stop: a row by its id, as `visibleOrder` names it, or a group's header. */
 export type SidebarTabStop = { kind: 'session'; id: string } | { kind: 'group'; key: string }
 
+/** Whether a session summary itself is actively running, starting, or waiting on permission. */
+export function isRunningSessionSummary(
+  summary: Pick<
+    SessionSummary,
+    'status' | 'phase' | 'attention' | 'permissionCount' | 'archivedAt'
+  >,
+): boolean {
+  if (summary.archivedAt != null) return false
+  return (
+    isActivelyRunning(summary) ||
+    summary.status === 'starting' ||
+    summary.permissionCount > 0 ||
+    summary.attention === 'permission'
+  )
+}
+
+/** Whether a session node has active work itself, in a sub-session, or in a waiting sub-agent. */
+export function isRunningSessionNode(node: SessionNode): boolean {
+  if (node.summary.archivedAt != null) return false
+  if (node.running || node.permissionCount > 0) return true
+  if (isRunningSessionSummary(node.summary)) return true
+  return node.children.some(isRunningSessionNode)
+}
+
+/** Whether a sidebar row stays visible under its project folder while the folder is collapsed. */
+export function isCollapsedVisibleRow(row: SidebarRow): boolean {
+  if (row.kind === 'session') return isRunningSessionNode(row.node)
+  if (row.task.archivedAt != null) return false
+  if (
+    row.task.status === 'running' &&
+    (row.task.running || (row.task.needsYou && !row.task.error))
+  ) {
+    return true
+  }
+  return row.origin !== undefined && isRunningSessionNode(row.origin)
+}
+
 /**
  * The rows the sidebar lists, in its order: Pinned, then No project's, then each project's. A
- * collapsed group, parent or task leaves out the rows it hides. A row is a session's id, a task's,
- * or a task's step: its session's id, or `taskId/stepId` for a person's step.
+ * collapsed project folder keeps its running rows while hiding idle ones; collapsed host, Pinned,
+ * parent or task groups leave out the rows they hide. A row is a session's id, a task's, or a
+ * task's step: its session's id, or `taskId/stepId` for a person's step.
  */
 export function visibleOrder(
   view: SidebarView,
@@ -1310,7 +1348,9 @@ export function visibleOrder(
     !isSessionInArchivedProject(node.summary, projects)
   const shownTask = (task: TaskSummary) =>
     hosts.includes(hostOfPath(task.projectPath)) && !isArchivedPath(task.projectPath)
-  const reachable = (path: string) => !view.away?.includes(hostOfPath(path) ?? '')
+  const hostAway = (hostId: string | null) =>
+    hostId !== null && Boolean(view.away?.includes(hostId))
+  const reachable = (path: string) => !hostAway(hostOfPath(path))
   const flatten = (rows: SidebarRow[], open = true): string[] =>
     rows.flatMap((row) =>
       row.kind === 'session'
@@ -1325,30 +1365,30 @@ export function visibleOrder(
               : []),
           ],
     )
-  const projectRows = (project: Project): string[] =>
-    view.collapsedProjects[project.path]
-      ? []
-      : flatten(
-          sortedSidebarRows(
-            projectSessionTree(byId, project, projects),
-            listedTasks(tasks, projectFolders(project)),
-            projectSessionSort(project),
-            project.sessionOrder,
-            'top',
-          ),
-        )
-  const noProjectRows = (hostId: string | null): string[] =>
-    view.collapsedProjects[noProjectGroup(hostId)]
-      ? []
-      : flatten(
-          sortedSidebarRows(
-            sessionTree(byId, null, hostId),
-            [],
-            noProjectSessionSort(noProjects, hostId),
-            noProjectSessionOrder(noProjects, hostId),
-            'top',
-          ),
-        )
+  const projectRows = (project: Project): string[] => {
+    const collapsed = Boolean(view.collapsedProjects[project.path])
+    if (collapsed && !reachable(project.path)) return []
+    const rows = sortedSidebarRows(
+      projectSessionTree(byId, project, projects),
+      listedTasks(tasks, projectFolders(project)),
+      projectSessionSort(project),
+      project.sessionOrder,
+      'top',
+    )
+    return flatten(collapsed ? rows.filter(isCollapsedVisibleRow) : rows)
+  }
+  const noProjectRows = (hostId: string | null): string[] => {
+    const collapsed = Boolean(view.collapsedProjects[noProjectGroup(hostId)])
+    if (collapsed && hostAway(hostId)) return []
+    const rows = sortedSidebarRows(
+      sessionTree(byId, null, hostId),
+      [],
+      noProjectSessionSort(noProjects, hostId),
+      noProjectSessionOrder(noProjects, hostId),
+      'top',
+    )
+    return flatten(collapsed ? rows.filter(isCollapsedVisibleRow) : rows)
+  }
   const folderRows = (folder: PinnedFolder): string[] =>
     folder.project ? projectRows(folder.project) : noProjectRows(folder.hostId)
   const order = [
@@ -1415,11 +1455,13 @@ function isFastVisibleSession(
   if (s.pinnedAt) {
     return !isSessionInArchivedProject(s, projects) && !view.collapsedProjects[PINNED_GROUP]
   }
+  const away = hostId !== null && Boolean(view.away?.includes(hostId))
   if (s.scratch) {
     const pinned = noProjectPinned(noProjects, hostId)
     if (pinned && view.collapsedProjects[PINNED_GROUP]) return false
     if (!pinned && view.collapsedProjects[hostGroup(hostId)]) return false
-    return !view.collapsedProjects[noProjectGroup(hostId)]
+    if (!view.collapsedProjects[noProjectGroup(hostId)]) return true
+    return !away && isRunningSessionSummary(s)
   }
   const project = findProjectForSession(projects, s)
   if (!project || isProjectArchived(project)) return false
@@ -1428,7 +1470,8 @@ function isFastVisibleSession(
   } else if (view.collapsedProjects[hostGroup(hostId)]) {
     return false
   }
-  return !view.collapsedProjects[project.path]
+  if (!view.collapsedProjects[project.path]) return true
+  return !away && isRunningSessionSummary(s)
 }
 
 /**

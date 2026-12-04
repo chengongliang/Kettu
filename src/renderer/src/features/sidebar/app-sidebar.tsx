@@ -14,6 +14,7 @@ import type {
   Project,
   SessionSortMode,
 } from '@shared/agent-host'
+import type { TaskSummary } from '@shared/workflow'
 import { newSession } from '@renderer/app/actions'
 import { retryHostState } from '@renderer/app/bootstrap'
 import {
@@ -72,6 +73,7 @@ import {
   hostGroup,
   hostOfSession,
   hostsWithNoProjectSessions,
+  isCollapsedVisibleRow,
   keepSameNodes,
   noProjectGroup,
   pinnedSummaries,
@@ -636,13 +638,31 @@ function ProjectGroup({
     registerSidebarSortGroup(key, { element, onReorder: handleReorder })
     return () => registerSidebarSortGroup(key, null)
   }, [key, open, canSort, rows.length, handleReorder])
-  const folderSummary = useMemo(
-    () => collapsedFolderStatus(tree, { collapsed: !open, away, tasks }),
-    [tree, open, away, tasks],
+  const collapsedRows = useMemo(
+    () => (open || away ? [] : rows.filter(isCollapsedVisibleRow)),
+    [open, away, rows],
   )
+  const hiddenRows = useMemo(
+    () => (open ? [] : away ? rows : rows.filter((item) => !isCollapsedVisibleRow(item))),
+    [open, away, rows],
+  )
+  const folderSummary = useMemo(() => {
+    if (open || away) return null
+    const hiddenNodes: SessionNode[] = []
+    const hiddenTasks: TaskSummary[] = []
+    for (const item of hiddenRows) {
+      if (item.kind === 'session') hiddenNodes.push(item.node)
+      else {
+        hiddenTasks.push(item.task)
+        if (item.origin) hiddenNodes.push(item.origin)
+      }
+    }
+    return collapsedFolderStatus(hiddenNodes, { collapsed: true, away, tasks: hiddenTasks })
+  }, [open, away, hiddenRows])
   const folderLabel = folderSummary ? folderStatusText(t, folderSummary.counts) : undefined
   if (!project && tree.length === 0) return null
   const limited = limitRows(rows, allShown, (row) => rowInSight(row, shownId))
+  const shownRows = open ? limited.rows : collapsedRows
   const toggle = () => toggleGroup(key)
   const groupStop = stop?.kind === 'group' && stop.key === key
   const tabStopId = stop?.kind === 'session' ? stop.id : null
@@ -885,22 +905,26 @@ function ProjectGroup({
           )}
         </span>
       </div>
-      {open && rows.length > 0 && (
-        <ul ref={listRef} className="ui-as-chat-folder__chats">
+      {shownRows.length > 0 && (
+        <ul
+          ref={listRef}
+          className="ui-as-chat-folder__chats"
+          data-collapsed-running={!open ? '' : undefined}
+        >
           <RenameScope value={key}>
             <AnimatePresence initial={false}>
-              {limited.rows.map((row) => (
+              {shownRows.map((row) => (
                 <GroupRow
                   key={row.id}
                   row={row}
                   tabStopId={tabStopId}
                   indent
-                  sortGroupKey={canSort && rows.length > 1 ? key : undefined}
+                  sortGroupKey={open && canSort && rows.length > 1 ? key : undefined}
                 />
               ))}
             </AnimatePresence>
           </RenameScope>
-          {(limited.hidden > 0 || allShown) && rows.length > ROWS_SHOWN && (
+          {open && (limited.hidden > 0 || allShown) && rows.length > ROWS_SHOWN && (
             <li className="flex">
               <button
                 type="button"

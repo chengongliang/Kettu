@@ -1,12 +1,16 @@
 import { beforeEach, describe, expect, it } from 'vitest'
 import type { Project, SessionSummary } from '@shared/agent-host'
 import type { BotRequest } from '@shared/bots'
+import type { TaskSummary } from '@shared/workflow'
+import { onHost } from '@renderer/lib/host-paths'
+import { NO_PROJECT_GROUP, PINNED_GROUP } from './view'
 import { countBotHistoricalSessions } from './bots'
 import {
   archivedBotMainSessions,
   archivedSessions,
   groupSessionTree,
   hasNoProjectSessions,
+  isCollapsedVisibleRow,
   localHarnessCounts,
   needsYouSummaries,
   needsYouTree,
@@ -628,5 +632,247 @@ describe('session sorting and reordering', () => {
     store.setRegeneratingTitle('s2', true)
     store.setRegeneratingTitle('s2', false)
     expect(useSessionsStore.getState().regeneratingTitles).toEqual({})
+  })
+})
+
+describe('collapsed project running sessions (#4018)', () => {
+  const makeTask = (id: string, overrides: Partial<TaskSummary> = {}): TaskSummary => ({
+    id,
+    projectPath: '/proj/a',
+    title: id,
+    workflowId: 'wf-1',
+    workflowName: 'Workflow',
+    status: 'done',
+    end: 'done',
+    steps: [],
+    at: null,
+    needsYou: false,
+    error: false,
+    running: false,
+    branch: null,
+    worktreePath: null,
+    agents: ['claude-code'],
+    pinnedAt: null,
+    archivedAt: null,
+    unread: false,
+    createdAt: 1,
+    updatedAt: 1,
+    ...overrides,
+  })
+
+  it('keeps only actively running, starting, and permission-waiting rows when collapsed', () => {
+    const byId: Record<string, SessionSummary> = {
+      running: makeSummary('running', { status: 'running', phase: 'writing', updatedAt: 10 }),
+      starting: makeSummary('starting', { status: 'starting', updatedAt: 9 }),
+      waiting: makeSummary('waiting', {
+        status: 'awaiting_permission',
+        permissionCount: 1,
+        updatedAt: 8,
+      }),
+      parentWithRunningChild: makeSummary('parentWithRunningChild', {
+        status: 'ready',
+        updatedAt: 7,
+      }),
+      runningChild: makeSummary('runningChild', {
+        parentId: 'parentWithRunningChild',
+        status: 'running',
+        phase: null,
+        updatedAt: 7,
+      }),
+      parentWithWaitingSubagent: makeSummary('parentWithWaitingSubagent', {
+        status: 'ready',
+        updatedAt: 6,
+      }),
+      waitingSubagent: makeSummary('waitingSubagent', {
+        parentId: 'parentWithWaitingSubagent',
+        origin: 'subagent',
+        status: 'awaiting_permission',
+        permissionCount: 1,
+        updatedAt: 6,
+      }),
+      idle: makeSummary('idle', { status: 'ready', updatedAt: 5 }),
+      unread: makeSummary('unread', { status: 'ready', attention: 'unread', updatedAt: 4 }),
+      failed: makeSummary('failed', { status: 'failed', attention: 'error', updatedAt: 3 }),
+      interrupted: makeSummary('interrupted', {
+        status: 'closed',
+        interrupted: { at: 100, reason: 'restart' },
+        updatedAt: 2,
+      }),
+      waitingBg: makeSummary('waitingBg', {
+        agentId: 'antigravity',
+        status: 'running',
+        phase: 'waiting_background',
+        stillRunning: { commands: 1, subagents: 0, reportsBack: true },
+        updatedAt: 1,
+      }),
+    }
+    const tasks: TaskSummary[] = [
+      makeTask('taskRunning', { status: 'running', running: true, updatedAt: 11 }),
+      makeTask('taskWaiting', { status: 'running', needsYou: true, error: false, updatedAt: 10 }),
+      makeTask('taskStuck', { status: 'running', error: true, running: false, updatedAt: 9 }),
+      makeTask('taskDone', { status: 'done', unread: true, updatedAt: 8 }),
+      makeTask('taskOriginRunning', {
+        status: 'done',
+        from: { sessionId: 'running' },
+        updatedAt: 12,
+      }),
+    ]
+    const rows = sortedSidebarRows(sessionTree(byId, '/proj/a'), tasks, 'activity')
+    const kept = rows.filter(isCollapsedVisibleRow).map((r) => r.id)
+    expect(kept).toEqual([
+      'taskOriginRunning',
+      'taskRunning',
+      'taskWaiting',
+      'starting',
+      'waiting',
+      'parentWithRunningChild',
+      'parentWithWaitingSubagent',
+    ])
+  })
+
+  it('includes collapsed project running sessions in visibleOrder and sidebarTabStop, then retracts them when done', () => {
+    const project: Project = {
+      path: '/proj/a',
+      name: 'A',
+      missing: false,
+      lastOpenedAt: 1,
+    }
+    const pinnedProject: Project = {
+      path: '/proj/pinned',
+      name: 'Pinned',
+      missing: false,
+      lastOpenedAt: 1,
+      pinnedAt: 10,
+    }
+    const remoteHostId = 'a'.repeat(32)
+    const remotePath = onHost(remoteHostId, '/proj/r')
+    const remoteProject: Project = {
+      path: remotePath,
+      name: 'Remote',
+      missing: false,
+      lastOpenedAt: 1,
+    }
+    const byId: Record<string, SessionSummary> = {
+      runA: makeSummary('runA', {
+        projectPath: '/proj/a',
+        status: 'running',
+        phase: 'writing',
+        updatedAt: 300,
+      }),
+      idleA: makeSummary('idleA', { projectPath: '/proj/a', status: 'ready', updatedAt: 400 }),
+      parentA: makeSummary('parentA', { projectPath: '/proj/a', status: 'ready', updatedAt: 200 }),
+      childRunA: makeSummary('childRunA', {
+        projectPath: '/proj/a',
+        parentId: 'parentA',
+        status: 'running',
+        updatedAt: 250,
+      }),
+      scratchRun: makeSummary('scratchRun', {
+        projectPath: '/tmp/s1',
+        scratch: true,
+        status: 'starting',
+        updatedAt: 150,
+      }),
+      scratchIdle: makeSummary('scratchIdle', {
+        projectPath: '/tmp/s2',
+        scratch: true,
+        status: 'ready',
+        updatedAt: 160,
+      }),
+      pinnedProjRun: makeSummary('pinnedProjRun', {
+        projectPath: '/proj/pinned',
+        status: 'running',
+        updatedAt: 500,
+      }),
+      remoteRun: makeSummary('remoteRun', {
+        projectPath: remotePath,
+        status: 'running',
+        updatedAt: 600,
+      }),
+    }
+    const projects = [project, pinnedProject, remoteProject]
+    const collapsedView = {
+      main: { kind: 'session' as const, sessionId: 'runA' },
+      collapsedProjects: {
+        '/proj/a': true as const,
+        '/proj/pinned': true as const,
+        [NO_PROJECT_GROUP]: true as const,
+        [remotePath]: true as const,
+      },
+      expandedParents: { parentA: true },
+      hosts: [null, remoteHostId] as const,
+      away: [remoteHostId],
+    }
+
+    expect(visibleOrder(collapsedView, byId, projects)).toEqual([
+      'pinnedProjRun',
+      'scratchRun',
+      'runA',
+      'parentA',
+      'childRunA',
+    ])
+    // O(1) fast path matches running top-level session under collapsed project.
+    expect(sidebarTabStop(collapsedView, byId, projects)).toEqual({
+      kind: 'session',
+      id: 'runA',
+    })
+    // Fallback path matches idle parent kept visible by a running sub-session.
+    expect(
+      sidebarTabStop(
+        { ...collapsedView, main: { kind: 'session', sessionId: 'parentA' } },
+        byId,
+        projects,
+      ),
+    ).toEqual({ kind: 'session', id: 'parentA' })
+    // Offline remote host hides collapsed running sessions.
+    expect(
+      sidebarTabStop(
+        { ...collapsedView, main: { kind: 'session', sessionId: 'remoteRun' } },
+        byId,
+        projects,
+      ),
+    ).toEqual({ kind: 'group', key: PINNED_GROUP })
+
+    // Collapsing the Pinned section hides rows of collapsed pinned projects inside it.
+    expect(
+      visibleOrder(
+        {
+          ...collapsedView,
+          collapsedProjects: { ...collapsedView.collapsedProjects, [PINNED_GROUP]: true },
+        },
+        byId,
+        projects,
+      ),
+    ).toEqual(['scratchRun', 'runA', 'parentA', 'childRunA'])
+
+    // Once runA finishes while /proj/a stays collapsed, it leaves visibleOrder and Tab stop moves back.
+    const finishedProjectById = {
+      runA: { ...byId.runA!, status: 'ready' as const, phase: null, attention: 'unread' as const },
+      idleA: byId.idleA!,
+      parentA: byId.parentA!,
+      childRunA: byId.childRunA!,
+    }
+    expect(
+      visibleOrder(
+        {
+          main: { kind: 'session', sessionId: 'runA' },
+          collapsedProjects: { '/proj/a': true },
+          expandedParents: {},
+        },
+        finishedProjectById,
+        [project],
+      ),
+    ).toEqual(['parentA'])
+    expect(
+      sidebarTabStop(
+        {
+          main: { kind: 'session', sessionId: 'runA' },
+          collapsedProjects: { '/proj/a': true },
+          expandedParents: {},
+        },
+        finishedProjectById,
+        [project],
+      ),
+    ).toEqual({ kind: 'group', key: '/proj/a' })
   })
 })
